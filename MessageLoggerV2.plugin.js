@@ -1,8 +1,9 @@
 /**
  * @name MessageLoggerV2
- * @version 1.0.0
+ * @version 1.1.0
  * @author btc
- * @description Message logger (fixed for modern BetterDiscord). Local build by btc.
+ * @description Saves deleted/edited messages and ghost pings (standalone). Local build by btc.
+ * @source https://github.com/fizsorrir/Discord-MessageLoggerV2-Plugin
  */
 /*@cc_on
 @if (@_jscript)
@@ -46,69 +47,16 @@ module.exports = class MessageLoggerV2 {
     return 'MessageLoggerV2';
   }
   getVersion() {
-    return '1.0.0';
+    return '1.1.0';
   }
   getAuthor() {
     return 'btc';
   }
   getDescription() {
-    return 'Saves deleted/edited messages and ghost pings. Local build by btc.';
+    return 'Saves deleted/edited messages and ghost pings (standalone). Local build by btc.';
   }
   load() { }
   start() {
-    if (!global.ZeresPluginLibrary || !global.ZeresPluginLibrary.PluginUtilities) {
-      this._missingLib = true;
-      const libPath = BdApi.Plugins.folder + '\\0PluginLibrary.plugin.js';
-      const downloadUrls = [
-        'https://raw.githubusercontent.com/rauenzi/BDPluginLibrary/master/release/0PluginLibrary.plugin.js',
-        'https://betterdiscord.app/gh-redirect?id=9'
-      ];
-      const patchZlibExport = (code) => {
-        // BD needs module.exports to be the plugin class; upstream release exports only {ZeresPluginLibrary: ...}
-        const needle = 'module.exports.ZeresPluginLibrary = __webpack_exports__["default"];';
-        if (!code.includes(needle)) return code;
-        const fixed = `const __ZeresPluginLibrary = __webpack_exports__["default"];\nmodule.exports = __ZeresPluginLibrary;\nmodule.exports.ZeresPluginLibrary = __ZeresPluginLibrary;\nmodule.exports.default = __ZeresPluginLibrary;`;
-        return code.replace(needle, fixed);
-      };
-      BdApi.UI.showConfirmationModal(
-        "MessageLoggerV2 (btc v1)",
-        "Falta a dependência **ZeresPluginLibrary** (PluginLibrary) para o MessageLoggerV2 funcionar.\n\nPosso instalar automaticamente agora (já com correção de compatibilidade do BD). Depois disso, recarregue o Discord (Ctrl+R) e ative primeiro a ZeresPluginLibrary, depois o MessageLoggerV2.",
-        {
-          confirmText: "Instalar agora",
-          cancelText: "Agora não",
-          danger: false,
-          onConfirm: async () => {
-            try {
-              let text = '';
-              let lastErr = null;
-              for (const url of downloadUrls) {
-                try {
-                  const res = await fetch(url, { redirect: 'follow' });
-                  if (!res.ok) throw new Error('HTTP ' + res.status);
-                  const body = await res.text();
-                  if (body && body.length > 1000 && /PluginLibrary|ZeresPluginLibrary/.test(body)) {
-                    text = body;
-                    break;
-                  }
-                  lastErr = new Error('Invalid PluginLibrary payload from ' + url);
-                } catch (e) {
-                  lastErr = e;
-                }
-              }
-              if (!text) throw lastErr || new Error('Could not download PluginLibrary');
-              text = patchZlibExport(text);
-              require('fs').writeFileSync(libPath, text, 'utf8');
-              BdApi.UI.showToast('ZeresPluginLibrary instalada. Recarregue o Discord (Ctrl+R).', { type: 'success' });
-            } catch (err) {
-              try { require('electron').shell.openExternal(downloadUrls[downloadUrls.length - 1]); } catch {}
-              BdApi.UI.showToast('Não consegui instalar automaticamente. Abri a página da PluginLibrary.', { type: 'error' });
-              console.error('[MessageLoggerV2] Failed to auto-install ZeresPluginLibrary', err);
-            }
-          }
-        }
-      );
-      return;
-    }
     let onLoaded = () => {
       try {
         if (!this.UserStore) this.UserStore = Webpack.getByKeys('getCurrentUser', 'getUser', { searchExports: true });
@@ -144,7 +92,17 @@ module.exports = class MessageLoggerV2 {
   getChanges() {
     return [
       {
-        title: 'v1 (btc)',
+        title: 'v1.1.0 (btc)',
+        type: 'fixed',
+        items: [
+          'Deleted messages now get a more reliable red highlight (class + data-attribute fallback).',
+          'Removed ZeresPluginLibrary dependency (standalone plugin).',
+          'Improved Discord/BD compatibility for class lookup and DOM observer handling.',
+          'Kept local build credits as btc only.'
+        ]
+      },
+      {
+        title: 'v1.0.0 (btc)',
         type: 'improved',
         items: [
           'Local v1 build by btc.',
@@ -541,12 +499,15 @@ module.exports = class MessageLoggerV2 {
     this.menu = {};
     this.menu.classes = {};
     this.menu.filter = '';
-    this.menu.open = false;;
+    this.menu.open = false;
+
+    this.observer = this.observer || {};
+    this.observerListeners = Array.isArray(this.observerListeners) ? this.observerListeners : [];
 
     const chatContent = this.getClassesModule('chatContent');
     this.observer.chatContentClass = ((chatContent && chatContent.chatContent) || 'chat-3bRxxu').split(/ /g)[0];
     this.observer.chatClass = this.getClass('chatContent chat') || 'chat_f75fb0';
-    this.observer.titleClass = !chatContent ? 'ERROR-CLASSWTF' : this.getSingleClass('chatContent title');
+    this.observer.titleClass = !chatContent ? 'title-3qD0b-' : this.getSingleClass('chatContent title');
     this.observer.containerCozyClass = this.safeGetClass(() => this.getSingleClass('containerCozyBounded', true), 'containerCozyBounded');
 
     this.localUser = this.UserStore.getCurrentUser();
@@ -657,22 +618,47 @@ module.exports = class MessageLoggerV2 {
     if (this.selectedChannel) this.cacheChannelMessages(this.selectedChannel.id);
 
     // todo: custom deleted message text color
+    const deletedSelectors = [
+      `.${this.style.deleted}`,
+      `[data-mlv2-deleted="true"][data-mlv2-deleted-style="default"]`,
+      `.mlv2-deleted`,
+    ].join(', ');
+    const deletedAltSelectors = [
+      `.${this.style.deletedAlt}`,
+      `[data-mlv2-deleted="true"][data-mlv2-deleted-style="alt"]`,
+      `.mlv2-deleted-alt`,
+    ].join(', ');
+
     BdApi.DOM.addStyle(
       (this.style.css = !this.settings.obfuscateCSSClasses ? 'ML2-CSS' : this.randomString()),
       `
-                .${this.style.deleted} .${this.classes.markup}, .${this.style.deleted} .${this.classes.markup} .hljs, .${this.style.deleted} .container-1ov-mD *{
+                /* Deleted message tint (class-based + data-attribute fallback) */
+                ${deletedSelectors} .${this.classes.markup || 'markup'},
+                ${deletedSelectors} .${this.classes.markup || 'markup'} .hljs,
+                ${deletedSelectors} [class*="markup"],
+                ${deletedSelectors} [class*="messageContent"],
+                ${deletedSelectors} [class*="messageContent"] *,
+                ${deletedSelectors} [id^="message-content-"],
+                ${deletedSelectors} [id^="message-content-"] * {
                     color: #f04747 !important;
                 }
-                html #app-mount .${this.style.deletedAlt} {
+                ${deletedSelectors} [class*="embedWrapper"] *,
+                ${deletedSelectors} [class*="embed"] [class*="embedDescription"],
+                ${deletedSelectors} [class*="embed"] [class*="embedFieldValue"] {
+                    color: #f04747 !important;
+                }
+                html #app-mount ${deletedAltSelectors} {
                   background-color: rgba(240, 71, 71, 0.15) !important;
                 }
-                html #app-mount .${this.style.deletedAlt}:hover, html #app-mount .${this.style.deletedAlt}.selected-2P5D_Z {
+                html #app-mount ${deletedAltSelectors}:hover,
+                html #app-mount ${deletedAltSelectors}[class*="selected"],
+                html #app-mount ${deletedAltSelectors}[class*="replying"] {
                   background-color: rgba(240, 71, 71, 0.10) !important;
                 }
-                .theme-dark .${this.classes.markup}.${this.style.edited} .${this.style.edited} {
+                .theme-dark ${this.classes.markup ? '.' + this.classes.markup : '[class*="markup"]'}.${this.style.edited} .${this.style.edited} {
                     filter: brightness(70%);
                 }
-                .theme-light .${this.classes.markup}.${this.style.edited} .${this.style.edited} {
+                .theme-light ${this.classes.markup ? '.' + this.classes.markup : '[class*="markup"]'}.${this.style.edited} .${this.style.edited} {
                     opacity: 0.5;
                 }
 
@@ -685,11 +671,25 @@ module.exports = class MessageLoggerV2 {
                     text-indent: 0;
                 }
 
-                .theme-dark .${this.style.deleted}:not(:hover) img:not(.${this.classes.avatar}), .${this.style.deleted}:not(:hover) .mention, .${this.style.deleted}:not(:hover) .reactions, .${this.style.deleted}:not(:hover) a {
+                .theme-dark .${this.style.deleted}:not(:hover) img:not(${this.classes.avatar ? '.' + this.classes.avatar : '[class*="avatar"]'}),
+                .theme-dark .${this.style.deleted}:not(:hover) [class*="mention"],
+                .theme-dark .${this.style.deleted}:not(:hover) [class*="reaction"],
+                .theme-dark .${this.style.deleted}:not(:hover) a,
+                .theme-dark [data-mlv2-deleted="true"]:not(:hover) img:not(${this.classes.avatar ? '.' + this.classes.avatar : '[class*="avatar"]'}),
+                .theme-dark [data-mlv2-deleted="true"]:not(:hover) [class*="mention"],
+                .theme-dark [data-mlv2-deleted="true"]:not(:hover) [class*="reaction"],
+                .theme-dark [data-mlv2-deleted="true"]:not(:hover) a {
                     filter: grayscale(100%) !important;
                 }
 
-                .${this.style.deleted} img:not(.${this.classes.avatar}), .${this.style.deleted} .mention, .${this.style.deleted} .reactions, .${this.style.deleted} a {
+                .${this.style.deleted} img:not(${this.classes.avatar ? '.' + this.classes.avatar : '[class*="avatar"]'}),
+                .${this.style.deleted} [class*="mention"],
+                .${this.style.deleted} [class*="reaction"],
+                .${this.style.deleted} a,
+                [data-mlv2-deleted="true"] img:not(${this.classes.avatar ? '.' + this.classes.avatar : '[class*="avatar"]'}),
+                [data-mlv2-deleted="true"] [class*="mention"],
+                [data-mlv2-deleted="true"] [class*="reaction"],
+                [data-mlv2-deleted="true"] a {
                     transition: filter 0.3s !important;
                 }
 
@@ -849,6 +849,9 @@ module.exports = class MessageLoggerV2 {
     );
     this.patchMessages();
     this.patchModal();
+    this._ensureObserver();
+    setTimeout(() => this.markDeletedMessagesInDom(), 250);
+    setTimeout(() => this.markDeletedMessagesInDom(), 1500);
 
     // const createKeybindListener = () => {
     //   this.keybindListener = new (Webpack.getModule(m => typeof m === 'function' && m.toString().includes('.default.setOnInputEventCallback')))();
@@ -904,21 +907,7 @@ module.exports = class MessageLoggerV2 {
     //     setTimeout(refreshKeykindListener, 1000);
     //   })
     // );
-    /*
-        this.unpatches.push(
-          this.Patcher.instead(ZeresPluginLibrary.WebpackModules.getByDisplayName('TextAreaAutosize').prototype, 'focus', (thisObj, args, original) => {
-            if (this.menu.open) return;
-            return original(...args);
-          })
-        );
 
-        this.unpatches.push(
-          this.Patcher.instead(ZeresPluginLibrary.WebpackModules.getByDisplayName('LazyImage').prototype, 'getSrc', (thisObj, args, original) => {
-            let indx;
-            if (thisObj && thisObj.props && thisObj.props.src && ((indx = thisObj.props.src.indexOf('?ML2=true')), indx !== -1)) return thisObj.props.src.substr(0, indx);
-            return original(...args);
-          })
-        ); */
 
     this.dataManagerInterval = setInterval(() => {
       this.handleMessagesCap();
@@ -1054,6 +1043,10 @@ module.exports = class MessageLoggerV2 {
       try {
         this._modalsApiUnsubcribe();
       } catch { }
+    try { this._domObserver?.disconnect?.(); } catch {}
+    this._domObserver = null;
+    this._domObserverTarget = null;
+    this.observerListeners = [];
     // console.log('invalidating cache');
     this.invalidateAllChannelCache();
     //  if (this.selectedChannel) this.cacheChannelMessages(this.selectedChannel.id); // bad idea?
@@ -1061,17 +1054,19 @@ module.exports = class MessageLoggerV2 {
   automaticallyUpdate() { /* disabled */ }
 
   subscribeObserver(callback, filter) {
+    this._ensureObserver();
     if (!Array.isArray(this.observerListeners)) this.observerListeners = [];
     const sub = { callback, filter };
     this.observerListeners.push(sub);
     return sub;
   }
   subscribeToQuerySelector(callback, selector) {
+    this._ensureObserver();
     if (!Array.isArray(this.observerListeners)) this.observerListeners = [];
     const sub = {
       callback, filter: mutation => {
-        return mutation.target.matches(selector)
-          || Array.from(mutation.addedNodes).concat(Array.from(mutation.removedNodes))
+        return mutation.target?.matches?.(selector)
+          || Array.from(mutation.addedNodes || []).concat(Array.from(mutation.removedNodes || []))
             .find(n => n instanceof Element && (n.matches(selector) || n.querySelector(selector)));
       }
     };
@@ -1079,9 +1074,162 @@ module.exports = class MessageLoggerV2 {
     return sub;
   }
   unsubscribeObserver(subscription) {
-    if (!this.observerListeners.includes(subscription)) subscription = this.observerListeners.find(s => s.callback === subscription)
-    this.lodash.remove(this.observerListeners, r => r === subscription);
+    if (!Array.isArray(this.observerListeners) || !this.observerListeners.length) return;
+    let target = subscription;
+    if (!this.observerListeners.includes(target)) target = this.observerListeners.find(s => s.callback === subscription);
+    if (!target) return;
+    this.observerListeners = this.observerListeners.filter(s => s !== target);
   }
+  _ensureObserver() {
+    if (this._domObserver && this._domObserverTarget === document.body) return;
+    try { this._domObserver?.disconnect?.(); } catch {}
+    this._domObserverTarget = document.body;
+    this._domObserver = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        try { this.observer(mutation); } catch (e) { /* ignore */ }
+      }
+    });
+    try {
+      this._domObserver.observe(document.body, { childList: true, subtree: true });
+    } catch (e) {
+      Logger.warn('MessageLoggerV2', 'Failed to start DOM observer', e);
+    }
+  }
+  _getMessageIdFromElement(el) {
+    try {
+      if (!el || el.nodeType !== 1) return null;
+
+      const tryMatch = (str) => {
+        if (typeof str !== 'string' || !str) return null;
+        let m = /chat-messages-(?:[^-]+-)?(\d{16,})/.exec(str);
+        if (m?.[1]) return m[1];
+        m = /message-content-(\d{16,})/.exec(str);
+        if (m?.[1]) return m[1];
+        m = /message-(?:content|timestamp|username)-(\d{16,})/.exec(str);
+        if (m?.[1]) return m[1];
+        return null;
+      };
+
+      // Self
+      let id = tryMatch(el.id) || tryMatch(el.getAttribute?.('id'));
+      if (id) return id;
+      id = tryMatch(el.getAttribute?.('aria-labelledby')) || tryMatch(el.getAttribute?.('data-list-item-id'));
+      if (id) return id;
+
+      // Common nearby nodes
+      const direct = el.querySelector?.('[id^="chat-messages-"], [id^="message-content-"], [aria-labelledby*="message-content-"], [data-list-item-id*="chat-messages"]');
+      if (direct && direct !== el) {
+        id = this._getMessageIdFromElement(direct);
+        if (id) return id;
+      }
+
+      // Walk up a bit (for nodes inside message content)
+      let cur = el;
+      for (let i = 0; i < 6 && cur; i++) {
+        id = tryMatch(cur.id) || tryMatch(cur.getAttribute?.('id')) || tryMatch(cur.getAttribute?.('aria-labelledby')) || tryMatch(cur.getAttribute?.('data-list-item-id'));
+        if (id) return id;
+        cur = cur.parentElement;
+      }
+    } catch {}
+    return null;
+  }
+
+  _findDeletedMessageHost(el) {
+    if (!el || el.nodeType !== 1) return el;
+    const selectors = [
+      'li[id^="chat-messages-"]',
+      '[class*="messageListItem"]',
+      '[class*="message-"]',
+      '[class*="messageCozy"]',
+      '[class*="groupStart"]'
+    ];
+    for (const sel of selectors) {
+      try {
+        const hit = el.closest?.(sel);
+        if (hit) return hit;
+      } catch {}
+    }
+    return el;
+  }
+
+  _markDeletedDomElement(el, record) {
+    try {
+      if (!el || el.nodeType !== 1 || !record?.delete_data) return false;
+      const host = this._findDeletedMessageHost(el);
+      const deletedClass = this.settings.useAlternativeDeletedStyle ? this.style.deletedAlt : this.style.deleted;
+      if (deletedClass) {
+        for (const part of String(deletedClass).split(/\s+/).filter(Boolean)) {
+          try { host.classList.add(part); } catch {}
+        }
+      }
+      host.setAttribute('data-mlv2-deleted', 'true');
+      host.setAttribute('data-mlv2-deleted-style', this.settings.useAlternativeDeletedStyle ? 'alt' : 'default');
+
+      // Also mark content nodes (helps when host styling misses text nodes)
+      const contentNodes = host.querySelectorAll?.('[id^="message-content-"], [class*="messageContent"], [class*="markup"]') || [];
+      for (const content of contentNodes) {
+        try {
+          content.setAttribute('data-mlv2-deleted', 'true');
+          content.setAttribute('data-mlv2-deleted-style', this.settings.useAlternativeDeletedStyle ? 'alt' : 'default');
+        } catch {}
+      }
+
+      // Tooltip (best-effort)
+      if (!host.__mlv2DeletedTooltip && record.delete_data?.time && this.tools?.createMomentObject) {
+        try {
+          const text = 'Deleted: ' + this.tools.createMomentObject(record.delete_data.time).format('LLLL');
+          BdApi.UI.createTooltip(host, text, { side: 'left' });
+          host.__mlv2DeletedTooltip = true;
+        } catch {}
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  markDeletedMessagesInDom(addedNodes) {
+    try {
+      if (!this.messageRecord) return;
+      const roots = [];
+      if (addedNodes && typeof addedNodes[Symbol.iterator] === 'function') {
+        for (const n of addedNodes) {
+          if (n?.nodeType === 1) roots.push(n);
+        }
+      }
+      if (roots.length === 0) {
+        roots.push(document.querySelector('[class*="chatContent"]') || document);
+      }
+
+      const seen = new Set();
+      for (const root of roots) {
+        let candidates = [];
+        if (root === document) {
+          candidates = Array.from(document.querySelectorAll('li[id^="chat-messages-"], [id^="chat-messages-"], [data-list-item-id*="chat-messages"]'));
+        } else {
+          try {
+            if (root.matches?.('li[id^="chat-messages-"], [id^="chat-messages-"], [data-list-item-id*="chat-messages"]')) candidates.push(root);
+          } catch {}
+          try {
+            candidates.push(...(root.querySelectorAll?.('li[id^="chat-messages-"], [id^="chat-messages-"], [data-list-item-id*="chat-messages"]') || []));
+          } catch {}
+        }
+
+        for (const el of candidates) {
+          if (!el || seen.has(el)) continue;
+          seen.add(el);
+          const id = this._getMessageIdFromElement(el);
+          if (!id) continue;
+          const record = this.messageRecord[id];
+          if (!record?.delete_data) continue;
+          this._markDeletedDomElement(el, record);
+        }
+      }
+    } catch (err) {
+      // silent; DOM fallback should never break the plugin
+    }
+  }
+
   // title-3qD0b- da-title container-1r6BKw da-container themed-ANHk51 da-themed
   // chatContent-a9vAAp da-chatContent
   observer(mutations) {
@@ -1099,7 +1247,9 @@ module.exports = class MessageLoggerV2 {
     const { addedNodes } = mutations;
     let isChat = false;
     let isTitle = false;
+    let sawAddedNodes = false;
     for (const change of addedNodes) {
+      if (change?.nodeType === 1) sawAddedNodes = true;
       //  || (isChat = typeof change.className === 'string' && change.className.indexOf(this.observer.chatContentClass) !== -1) || (isTitle = typeof change.className === 'string' && change.className.indexOf(this.observer.titleClass) !== -1) || (change.style && change.style.cssText === 'border-radius: 2px; background-color: rgba(114, 137, 218, 0);') || (typeof change.className === 'string' && change.className.indexOf(this.observer.containerCozyClass) !== -1)
       if (
         // check if we went from non chat to chat
@@ -1114,6 +1264,9 @@ module.exports = class MessageLoggerV2 {
             this.selectedChannel = this.getSelectedTextChannel();
             this.noTintIds = [];
             this.editModifiers = {};
+            // DOM fallback: repaint after channel/message list rerender
+            setTimeout(() => this.markDeletedMessagesInDom(), 0);
+            setTimeout(() => this.markDeletedMessagesInDom(), 250);
           }
           if (!this.selectedChannel) return Logger.warn('MessageLoggerV2', 'Chat was loaded but no text channel is selected');
           if (isTitle && this.settings.showOpenLogsButton) {
@@ -1149,6 +1302,11 @@ module.exports = class MessageLoggerV2 {
         }
         break;
       }
+    }
+
+    // Fallback pass for normal message appends/rerenders when React patch misses.
+    if (sawAddedNodes) {
+      try { this.markDeletedMessagesInDom(addedNodes); } catch {}
     }
   }
   getSettingsPanel() {
@@ -1627,39 +1785,7 @@ module.exports = class MessageLoggerV2 {
               id: 'contextmenuSubmenuName',
               type: 'text',
               value: this.settings.contextmenuSubmenuName
-            } /* ,
-          {
-            name: 'Image cache directory',
-            note: 'Press enter to save the path',
-            id: 'imageCacheDir',
-            type: 'path',
-            onChange: val => {
-              console.log(this.settings.imageCacheDir, val, 'what?');
-              if (this.settings.imageCacheDir === val) return;
-              const savedImages = this.nodeModules.fs.readdirSync(this.settings.imageCacheDir);
-              console.log(savedImages);
-              if (!savedImages.length) return;
-              function humanFileSize(bytes, si) {
-                const thresh = si ? 1000 : 1024;
-                if (Math.abs(bytes) < thresh) return `${bytes} B`;
-                const units = si ? ['kB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'] : ['KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB', 'ZiB', 'YiB'];
-                let u = -1;
-                do {
-                  bytes /= thresh;
-                  ++u;
-                } while (Math.abs(bytes) >= thresh && u < units.length - 1);
-                return `${bytes.toFixed(1)}${units[u]}`;
-              }
-              let sz = 0;
-              for (let image of savedImages) ;
-              const size = humanFileSize(this.nodeModules.fs.statSync(this.settings.imageCacheDir).size);
-              ZeresPluginLibrary.Modals.showModal('Move images', React.createElement(ZeresPluginLibrary.DiscordModules.TextElement.default, { color: ZeresPluginLibrary.DiscordModules.TextElement.Colors.PRIMARY, children: [`Would you like to move ${savedImages.length} images from the old folder to the new? Size of all images is ${size}.`] }), {
-                confirmText: 'Yes',
-                onConfirm: () => {}
-              });
-              //this.settings.imageCacheDir = val;
             }
-          } */
           ]
         },
         {
@@ -1689,38 +1815,63 @@ module.exports = class MessageLoggerV2 {
     return BdApi.Utils.findInTree(tree, filter, { walkable: ["props", "children", "child", "sibling"] });
   }
   getClassesModule(...args) {
-    // returns a demangled object
-    const obj = Webpack.getBySource(...args.map(e => `:"${e}_`));
-    if (!obj) return Logger.warn('MessageLoggerV2', 'Could not find classes module with strings ', ...args);
+    // returns a demangled object (best-effort; Discord class modules change often)
+    let obj = null;
+    try { obj = Webpack.getBySource(...args.map(e => `:"${e}_`)); } catch {}
+    if (!obj) {
+      try { obj = BdApi.Webpack.getModule(m => { try { if (!m || typeof m !== 'object') return false; const vals = Object.values(m); return args.every(a => vals.some(v => typeof v === 'string' && v.startsWith(a + '_'))); } catch { return false; } }); } catch {}
+    }
+    if (!obj) {
+      try { obj = BdApi.Webpack.getByKeys?.(...args); } catch {}
+    }
+    if (!obj) {
+      Logger.warn('MessageLoggerV2', 'Could not find classes module with strings ', ...args);
+      return null;
+    }
     const out = {};
-    for (let val of Object.values(obj)) out[val.split('_')[0]] = val;
+    for (let val of Object.values(obj)) {
+      if (typeof val === 'string' && val.includes('_')) out[val.split('_')[0]] = val;
+    }
+    // also expose raw keys when present
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'string') out[k] = v;
+    }
     return out;
   }
   getClass(arg, thrw) {
     try {
-      const args = arg.split(' ');
-      return this.getClassesModule(...args)[args[args.length - 1]];
+      const args = arg.split(' ').filter(Boolean);
+      const mod = this.getClassesModule(...args);
+      if (mod) {
+        const key = args[args.length - 1];
+        if (typeof mod[key] === 'string') return mod[key];
+        // fallback: value that starts with key_
+        for (const v of Object.values(mod)) if (typeof v === 'string' && (v === key || v.startsWith(key + '_') || v.startsWith(key + '-'))) return v;
+      }
+      // last resort: raw class name (works in some contexts / custom builds)
+      return args[args.length - 1] || '';
     } catch (e) {
       if (thrw) throw e;
       if (!this.getClass.__warns) this.getClass.__warns = [];
-      if (this.localUser.id === '239513071272329217' && !this.getClass.__warns[arg] || Date.now() - this.getClass.__warns[arg] > 1000 * 60) {
+      if (!this.getClass.__warns[arg] || Date.now() - this.getClass.__warns[arg] > 1000 * 60) {
         Logger.warn('MessageLoggerV2', `Failed to get class with props ${arg}`, e);
         this.getClass.__warns[arg] = Date.now();
       }
-      return '';
+      return arg.split(' ').pop() || '';
     }
   };
   getSingleClass(arg, thrw) {
     try {
-      return this.getClass(arg, thrw).split(' ')[0];
+      const cls = this.getClass(arg, thrw);
+      return String(cls).split(' ')[0] || '';
     } catch (e) {
       if (thrw) throw e;
       if (!this.getSingleClass.__warns) this.getSingleClass.__warns = [];
-      if (this.localUser.id === '239513071272329217' && !this.getSingleClass.__warns[arg] || Date.now() - this.getSingleClass.__warns[arg] > 1000 * 60) {
+      if (!this.getSingleClass.__warns[arg] || Date.now() - this.getSingleClass.__warns[arg] > 1000 * 60) {
         Logger.warn('MessageLoggerV2', `Failed to get class with props ${arg}`, e);
         this.getSingleClass.__warns[arg] = Date.now();
       }
-      return '';
+      return (arg.split(' ').pop() || '').split(' ')[0];
     }
   };
   loadData(name, key, defaultData) {
@@ -1955,27 +2106,7 @@ module.exports = class MessageLoggerV2 {
     // TODO figure out if I can use this to get messages at a certain point
     this.tools.fetchMessages({ channelId: id, limit: 50, jump: (relative && { messageId: relative, ML2: true }) || undefined });
   }
-  /* UNUSED */
-  cachenChannelMessagesRelative(channelId, messageId) {
-    ZeresPluginLibrary.DiscordModules.APIModule.get({
-      url: ZeresPluginLibrary.DiscordModules.DiscordConstants.Endpoints.MESSAGES(channelId),
-      query: {
-        before: null,
-        after: null,
-        limit: 50,
-        around: messageId
-      }
-    })
-      .then(res => {
-        if (res.status != 200) return;
-        const results = res.body;
-        const final = results.filter(x => this.cachedMessageRecord.findIndex(m => x.id === m.id) == -1);
-        this.cachedMessageRecord.push(...final);
-      })
-      .catch(err => {
-        Logger.stacktrace('MessageLoggerV2', `Error caching messages from ${channelId} around ${messageId}`, err);
-      });
-  }
+  /* UNUSED (removed ZeresPluginLibrary dependency) */
   formatMarkup(content, channelId) {
     const markup = document.createElement('div');
 
@@ -2691,6 +2822,7 @@ module.exports = class MessageLoggerV2 {
           this.saveDeletedMessage(deleted, this.deletedMessageRecord);
           this.saveData();
           if (this.getSelectedTextChannel()?.id === dispatch.channelId) this.dispatcher.dispatch({ type: 'MLV2_FORCE_UPDATE_MESSAGE', id: dispatch.id });
+          setTimeout(() => this.markDeletedMessagesInDom(), 0);
         } else if (dispatch.type === 'MESSAGE_UPDATE') {
           if (!dispatch.message.edited_timestamp) {
             if (dispatch.message.embeds) {
@@ -2797,6 +2929,8 @@ module.exports = class MessageLoggerV2 {
         if ((!deletedMessages && !purgedMessages) || (!this.settings.showPurgedMessages && !this.settings.showDeletedMessages)) return callDefault(...args);
         if (this.settings.showDeletedMessages && deletedMessages) this.reAddDeletedMessages(dispatch.messages, deletedMessages, !dispatch.hasMoreAfter && !dispatch.isBefore, !dispatch.hasMoreBefore && !dispatch.isAfter);
         if (this.settings.showPurgedMessages && purgedMessages) this.reAddDeletedMessages(dispatch.messages, purgedMessages, !dispatch.hasMoreAfter && !dispatch.isBefore, !dispatch.hasMoreBefore && !dispatch.isAfter);
+        setTimeout(() => this.markDeletedMessagesInDom(), 0);
+        setTimeout(() => this.markDeletedMessagesInDom(), 250);
         return callDefault(...args);
       }
 
@@ -2857,6 +2991,8 @@ module.exports = class MessageLoggerV2 {
         if (!this.settings.showDeletedMessages) ret = callDefault(...args);
         else if (this.getSelectedTextChannel()?.id === dispatch.channelId) this.dispatcher.dispatch({ type: 'MLV2_FORCE_UPDATE_MESSAGE', id: dispatch.id });
         this.saveData();
+        setTimeout(() => this.markDeletedMessagesInDom(), 0);
+        setTimeout(() => this.markDeletedMessagesInDom(), 150);
       } else if (dispatch.type == 'MESSAGE_DELETE_BULK') {
         if (this.settings.showDeletedCount) {
           if (!this.deletedChatMessagesCount[channel.id]) this.deletedChatMessagesCount[channel.id] = 0;
@@ -2874,6 +3010,7 @@ module.exports = class MessageLoggerV2 {
           this.saveDeletedMessage(purged, this.purgedMessageRecord);
           if (this.getSelectedTextChannel()?.id === dispatch.channelId) this.dispatcher.dispatch({ type: 'MLV2_FORCE_UPDATE_MESSAGE', id: purged.id });
         }
+        setTimeout(() => this.markDeletedMessagesInDom(), 0);
 
         if (failedMessage && this.aggresiveMessageCaching)
           // forcefully cache the channel in case there are active convos there
@@ -3081,7 +3218,7 @@ module.exports = class MessageLoggerV2 {
   async patchMessages() {
     const Tooltip = Webpack.getBySource('VoidTooltip cannot find DOM node', { declarationFilter: e => e.Colors && e.prototype?.shouldShowTooltip }) || (e => e.children);
     const dateFormat = Webpack.getModule(e => typeof e === 'function' && e?.toString()?.includes('sameDay'), { searchExports: true });
-    //const i18n = ZeresPluginLibrary.WebpackModules.find(e => e.Messages && e.Messages.HOME);
+
     /* suck it you retarded asshole devilfuck */
     const SuffixEdited = React.memo(e => {
       const text = (e.__MLV2_hasMore === 'before' || e.__MLV2_hasMore === 'after') ? `There are ${e.__MLV2_numHidden} more edited messages ${e.__MLV2_hasMore} this one! Click to show!` : null;
@@ -3270,51 +3407,126 @@ module.exports = class MessageLoggerV2 {
 
     const messageClass = this.getSingleClass('ephemeral message');
     const _self = this;
+    const isDeletedClassMatch = (className) => {
+      if (typeof className !== 'string' || !className) return false;
+      const parts = className.split(/\s+/g);
+      if (messageClass && parts.includes(messageClass)) return true;
+      // fallback heuristics for modern Discord class names
+      return parts.some(p => /^(message|messageCozy|messageGroupCozy|cozyMessage|groupStart|contents)/.test(p));
+    };
+
+    const attachDeletedTooltipRef = (propsObj, deleteTime, refKey = 'ref') => {
+      try {
+        if (!propsObj || typeof propsObj !== 'object' || !deleteTime) return;
+        const prev = propsObj[refKey];
+        propsObj[refKey] = (el) => {
+          try {
+            if (el && !el.__mlv2DeletedTooltip) {
+              BdApi.UI.createTooltip(el, 'Deleted: ' + _self.tools.createMomentObject(deleteTime).format('LLLL'), { side: 'left' });
+              el.__mlv2DeletedTooltip = true;
+            } else if (el && el.__mlv2DeletedTooltip && el.__mlv2DeletedTooltipLabel !== deleteTime) {
+              // no-op; BD tooltip has no simple updater
+              el.__mlv2DeletedTooltipLabel = deleteTime;
+            }
+          } catch {}
+          if (typeof prev === 'function') return prev(el);
+          if (prev && typeof prev === 'object') try { prev.current = el; } catch {}
+        };
+      } catch {}
+    };
+
+    const markDeletedNode = (node, deleteTime, { allowWrap = true } = {}) => {
+      if (!node?.props || typeof node.props !== 'object') return false;
+      const cls = typeof node.props.className === 'string' ? node.props.className : '';
+      const deletedClass = _self.settings.useAlternativeDeletedStyle ? _self.style.deletedAlt : _self.style.deleted;
+      if (cls && !cls.includes(deletedClass) && deletedClass) node.props.className = (cls + ' ' + deletedClass).trim();
+      else if (!cls && deletedClass) node.props.className = deletedClass;
+
+      // Stable attribute hooks for CSS (works even if class names are unexpected)
+      node.props['data-mlv2-deleted'] = 'true';
+      node.props['data-mlv2-deleted-style'] = _self.settings.useAlternativeDeletedStyle ? 'alt' : 'default';
+
+      // Tooltip hookup: only wrap component nodes (safe). For DOM nodes, attach a ref.
+      if (deleteTime) {
+        const canWrap = allowWrap && typeof node.type === 'function' && !node.__mlv2Wrapped;
+        if (canWrap) {
+          node.props.__MLV2_deleteTime = deleteTime;
+          node.props.__MLV2_type = node.type;
+          node.type = Message;
+          node.__mlv2Wrapped = true;
+        } else {
+          // DOM node or unsafe target: attach tooltip ref directly
+          attachDeletedTooltipRef(node.props, deleteTime, 'ref');
+        }
+      }
+      return true;
+    };
+
     function Message(props, ...whatever) {
       try {
-        const ret = props.__MLV2_type(props, ...whatever);
-        if (!props.__MLV2_deleteTime) return ret;
-        const oRef = ret.props.children.ref;
-        ret.props.children.ref = e => {
-          if (e && !e.__tooltip) {
-            BdApi.UI.createTooltip(e, 'Deleted: ' + _self.tools.createMomentObject(props.__MLV2_deleteTime).format('LLLL'), { side: 'left' });
-            e.__tooltip = true;
-          }
-          if (typeof oRef === 'function') return oRef(e);
-          else if (this.lodash.isObject(oRef)) oRef.current = e;
-        };
-        return ret;
+        const rendered = props.__MLV2_type(props, ...whatever);
+        if (!props.__MLV2_deleteTime || !rendered?.props) return rendered;
+
+        // Prefer attaching tooltip to an inner child ref (original behavior), but support DOM roots too.
+        const child = rendered.props?.children;
+        if (child && typeof child === 'object' && !Array.isArray(child) && child.props && typeof child.props === 'object') {
+          attachDeletedTooltipRef(child.props, props.__MLV2_deleteTime, 'ref');
+        } else {
+          attachDeletedTooltipRef(rendered.props, props.__MLV2_deleteTime, 'ref');
+        }
+        return rendered;
       } catch (err) {
         Logger.stacktrace(_self.getName(), 'Error in Message replacement component', err);
       }
       return null;
     }
+
     this.unpatches.push(
       this.Patcher.after(MemoMessage, 'type', (_, [props], ret) => {
-        const forceUpdate = React.useState(useStateConstant)[1];
-        React.useEffect(
-          () => {
-            function callback(e) {
-              if (!e || !e.id || e.id === props.message.id) forceUpdate({});
-            }
-            this.dispatcher.subscribe('MLV2_FORCE_UPDATE_MESSAGE', callback);
-            return () => {
-              this.dispatcher.unsubscribe('MLV2_FORCE_UPDATE_MESSAGE', callback);
-            };
-          },
-          [props.message.id, forceUpdate]
-        );
-        const record = this.messageRecord[props.message.id];
-        if (!record) return;
-        if (props.message.editedTimestamp) record.message.edited_timestamp = new Date(props.message.editedTimestamp).getTime();
-        if (!record.delete_data) return;
-        if (this.noTintIds.indexOf(props.message.id) !== -1) return;
-        const message = this.findInReactTree(ret, e => e && typeof e?.props?.className === 'string' && ~e?.props?.className?.split(' ').indexOf(messageClass));
-        if (!message) return;
-        message.props.className += ' ' + (this.settings.useAlternativeDeletedStyle ? this.style.deletedAlt : this.style.deleted);
-        message.props.__MLV2_deleteTime = record.delete_data.time;
-        message.props.__MLV2_type = message.type;
-        message.type = Message;
+        try {
+          const forceUpdate = React.useState(useStateConstant)[1];
+          React.useEffect(
+            () => {
+              function callback(e) {
+                if (!e || !e.id || e.id === props?.message?.id) forceUpdate({});
+              }
+              _self.dispatcher.subscribe('MLV2_FORCE_UPDATE_MESSAGE', callback);
+              return () => {
+                _self.dispatcher.unsubscribe('MLV2_FORCE_UPDATE_MESSAGE', callback);
+              };
+            },
+            [props?.message?.id, forceUpdate]
+          );
+
+          const record = _self.messageRecord[props?.message?.id];
+          if (!record) return;
+          if (props?.message?.editedTimestamp) record.message.edited_timestamp = new Date(props.message.editedTimestamp).getTime();
+          if (!record.delete_data) return;
+          if (_self.noTintIds.indexOf(props.message.id) !== -1) return;
+
+          // Primary: find the actual message node by class
+          let messageNode = _self.findInReactTree(ret, e => e?.props && typeof e.props.className === 'string' && isDeletedClassMatch(e.props.className), { walkable: ['props', 'children'] });
+
+          // Secondary: find a node that looks like message content wrapper
+          if (!messageNode) {
+            messageNode = _self.findInReactTree(ret, e => {
+              const c = e?.props?.className;
+              return typeof c === 'string' && /(messageContent|markup|contents-)/.test(c) && e?.props;
+            }, { walkable: ['props', 'children'] });
+          }
+
+          // Tertiary: mark root props (no type wrapping)
+          if (!messageNode && ret?.props) {
+            markDeletedNode(ret, record.delete_data.time, { allowWrap: false });
+            return;
+          }
+
+          if (messageNode) {
+            markDeletedNode(messageNode, record.delete_data.time, { allowWrap: true });
+          }
+        } catch (err) {
+          Logger.stacktrace(_self.getName(), 'Error applying deleted message tint', err);
+        }
       })
     );
     this.forceReloadMessages();
@@ -3387,43 +3599,7 @@ module.exports = class MessageLoggerV2 {
         }
       });
     }
-    /*
-    this.createModal.confirmationModal = class ConfirmationModal extends ZeresPluginLibrary.DiscordModules.ConfirmationModal {
-      constructor(props) {
-        super(props);
-        this._handleSubmit = this.handleSubmit.bind(this);
-        this._handleClose = this.handleClose.bind(this);
-        this.handleSubmit = this.handleSubmitEx.bind(this);
-        this.handleClose = this.handleCloseEx.bind(this);
-      }
-      handleSubmitEx(e) {
-        if (this.props.ml2Data) onClearLog(e);
-        else return this._handleSubmit(e);
-      }
-      handleCloseEx(e) {
-        if (this.props.ml2Data) onChangeOrder(e);
-        else return this._handleClose(e);
-      }
-      render() {
-        const ret = super.render();
-        if (!ret) return ret;
-        delete ret.props['aria-label'];
-        return ret;
-      }
-    };
-    this.unpatches.push(
-      ZeresPluginLibrary.Patcher.instead('MessageLoggerV2', ZeresPluginLibrary.DiscordModules.ConfirmationModal.prototype, 'componentDidMount', (thisObj, args, original) => {
-        if (thisObj.props.ml2Data) {
-          if (this.menu.refilterOnMount) {
-            this.refilterMessages();
-            this.menu.refilterOnMount = false;
-          }
-          document.getElementById(this.style.menuMessages).parentElement.parentElement.parentElement.scrollTop = this.scrollPosition;
-        }
-        return original(...args);
-      })
-    );
-*/
+
   }
   buildMenu(setup) {
     const ret = BdApi.ContextMenu.buildMenu(setup);
@@ -3579,32 +3755,7 @@ module.exports = class MessageLoggerV2 {
           verifyProfilePicture();
         }
       }
-      const profIcon = element.getElementsByClassName(classes.avatarImgSingle)[0];/*
-      profIcon.addEventListener('click', () => {
-        //if (isBot) return BdApi.UI.showToast('User is a bot, this action is not possible on a bot.', { type: 'error', timeout: 5000 });
-        if (userInfoBeingRequested) return BdApi.UI.showToast('Internal error', { type: 'info', timeout: 5000 });
-        if (noUserInfo) return BdApi.UI.showToast('Could not get user info!', { type: 'error' });
-        ZeresPluginLibrary.Popouts.showUserPopout(profIcon, author);
-      });
-      profIcon.addEventListener('contextmenu', e => {
-        //if (isBot) return BdApi.UI.showToast('User is a bot, this action is not possible on a bot.', { type: 'error', timeout: 5000 });
-        if (userInfoBeingRequested) return BdApi.UI.showToast('Internal error', { type: 'info', timeout: 5000 });
-        if (noUserInfo) return BdApi.UI.showToast('Could not get user info! You can only delete or copy to clipboard!', { timeout: 5000 });
-        Webpack.getByKeys('openUserContextMenu').openUserContextMenu(e, author, channel || this.menu.randomValidChannel);
-      });
-      const nameLink = element.getElementsByClassName(classes.extra[10])[0];
-      nameLink.addEventListener('click', () => {
-        //if (isBot) return BdApi.UI.showToast('User is a bot, this action is not possible on a bot.', { type: 'error', timeout: 5000 });
-        if (userInfoBeingRequested) return BdApi.UI.showToast('Internal error', { type: 'info', timeout: 5000 });
-        if (noUserInfo) return BdApi.UI.showToast('Could not get user info!', { type: 'error' });
-        ZeresPluginLibrary.Popouts.showUserPopout(nameLink, author);
-      });
-      nameLink.addEventListener('contextmenu', e => {
-        //if (isBot) return BdApi.UI.showToast('User is a bot, this action is not possible on a bot.', { type: 'error', timeout: 5000 });
-        if (userInfoBeingRequested) return BdApi.UI.showToast('Internal error', { type: 'info', timeout: 5000 });
-        if (noUserInfo) return BdApi.UI.showToast('Could not get user info! You can only delete or copy to clipboard!', { type: 'error', timeout: 5000 });
-        Webpack.getByKeys('openUserContextMenu').openUserContextMenu(e, author, channel || this.menu.randomValidChannel);
-      }); */
+      const profIcon = element.getElementsByClassName(classes.avatarImgSingle)[0];
       const timestampEl = element.getElementsByClassName(classes.extra[11])[0];
       timestampEl.addEventListener('contextmenu', e => {
         const messages = [element];
@@ -4013,42 +4164,7 @@ module.exports = class MessageLoggerV2 {
           };
           for (let ii = 0; ii < message.attachments.length; ii++) handleCreateImage(message.attachments[ii], ii);
         }
-        if (message.embeds && message.embeds.length && false) {
-          const ddiv = document.createElement('div');
-          // TODO: optimize
-          if (!this.populateParent.__embedcontainer) this.populateParent.__embedcontainer = this.safeGetClass(() => Webpack.getByKeys('containerCozy', 'gifFavoriteButton').containerCozy, 'containerCozy');
-          ddiv.className = this.populateParent.__embedcontainer;
-          const fuckme = new (ZeresPluginLibrary.WebpackModules.getByDisplayName('MessageAccessories'))({ channel: this.tools.getChannel(message.channel_id) || this.menu.randomValidChannel });
-          for (const embed of message.embeds) {
-            const embedBase = {
-              GIFVComponent: ZeresPluginLibrary.WebpackModules.getByDisplayName('LazyGIFV'),
-              ImageComponent: ZeresPluginLibrary.WebpackModules.getByDisplayName('LazyImageZoomable'),
-              LinkComponent: ZeresPluginLibrary.WebpackModules.getByDisplayName('MaskedLink'),
-              VideoComponent: ZeresPluginLibrary.WebpackModules.getByDisplayName('LazyVideo'),
-              allowFullScreen: true,
-              autoPlayGif: true,
-              backgroundOpacity: '',
-              className: Webpack.getByKeys('embedWrapper', 'gifFavoriteButton').embedWrapper,
-              embed: Webpack.getByKeys('sanitizeEmbed').sanitizeEmbed(message.channel_id, message.id, embed),
-              hideMedia: false,
-              inlineGIFV: true,
-              maxMediaHeight: 300,
-              maxMediaWidth: 400,
-              maxThumbnailHeight: 80,
-              maxThumbnailWidth: 80,
-              suppressEmbed: false,
-              renderTitle: fuckme.renderEmbedTitle.bind(fuckme),
-              renderDescription: fuckme.renderEmbedDescription.bind(fuckme),
-              renderLinkComponent: Webpack.getByKeys('defaultRenderLinkComponent').defaultRenderLinkComponent,
-              renderImageComponent: Webpack.getByKeys('renderImageComponent').renderImageComponent,
-              renderVideoComponent: Webpack.getByKeys('renderVideoComponent').renderVideoComponent,
-              renderAudioComponent: Webpack.getByKeys('renderAudioComponent').renderAudioComponent,
-              renderMaskedLinkComponent: Webpack.getByKeys('renderMaskedLinkComponent').renderMaskedLinkComponent
-            };
-            ZeresPluginLibrary.DiscordModules.ReactDOM.render(React.createElement(ZeresPluginLibrary.WebpackModules.getByDisplayName('Embed'), embedBase), ddiv);
-          }
-          contentDiv.appendChild(ddiv);
-        }
+        // embed rendering in log viewer intentionally omitted (standalone build)
         if (!contentDiv.childElementCount && !message.content.length) return; // don't bother
         //messageContent.appendChild(divParent);
         parent.appendChild(messageGroup);
